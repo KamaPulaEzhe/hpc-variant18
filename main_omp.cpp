@@ -102,7 +102,9 @@ static void update_p(const System &s, double beta, const double *r, double *p) {
 }
 
 static Result solve_cg(const System &s, double delta, double *w, double *r, double *p, double *q) {
-    const int maxit = (s.g.M - 1) * (s.g.N - 1);
+    const int limit = (s.g.M - 1) * (s.g.N - 1);
+    const int fixed = fixed_benchmark_steps(limit);
+    const int maxit = fixed ? fixed : limit;
     Partials part(omp_get_max_threads());
     Result res = {0, 0.0};
 
@@ -118,7 +120,7 @@ static Result solve_cg(const System &s, double delta, double *w, double *r, doub
             double alpha = zr / part.sum(PQ, nt);
             update(s, alpha, p, q, w, r, my);
             diff = fabs(alpha) * sqrt(part.sum(PP, nt) * s.hh);
-            if (diff < delta) break;
+            if (fixed ? it == maxit : diff < delta) break;
             double zr_new = part.sum(ZR, nt);
             double beta = zr_new / zr;
             zr = zr_new;

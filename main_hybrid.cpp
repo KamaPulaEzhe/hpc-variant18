@@ -163,7 +163,9 @@ static void apply_columns(const LocalSystem &s, const double *p, double *q,
 static Result solve_cg(const LocalSystem &s, double delta, double *__restrict w,
                        double *__restrict r, double *__restrict p, double *__restrict q,
                        int &threads) {
-    const int maxit = (s.g.M - 1) * (s.g.N - 1);
+    const int limit = (s.g.M - 1) * (s.g.N - 1);
+    const int fixed = fixed_benchmark_steps(limit);
+    const int maxit = fixed ? fixed : limit;
     const double *__restrict inv_diag = s.iD.get();
     const double *__restrict rhs = s.B.get();
     const bool exchange = (s.size > 1);
@@ -265,7 +267,7 @@ static Result solve_cg(const LocalSystem &s, double delta, double *__restrict w,
                 if (!std::isfinite(diff) || !std::isfinite(zr_new)) {
                     error = "CG breakdown: non-finite iterate";
                     done = true;
-                } else if (diff < delta || zr_new == 0.0) {
+                } else if ((fixed ? it + 1 == maxit : diff < delta) || zr_new == 0.0) {
                     result = Result{it + 1, diff};
                     done = true;
                 } else {

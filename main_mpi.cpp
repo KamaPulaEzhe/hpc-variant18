@@ -264,7 +264,9 @@ static Result solve_cg(const LocalSystem &s, double delta, double *w, double *r,
                        bool overlap, Profile &profile) {
     double zr = init_cg(s, r, p);
     if (zr == 0.0) return Result{0, 0.0};
-    const int maxit = (s.g.M - 1) * (s.g.N - 1);
+    const int limit = (s.g.M - 1) * (s.g.N - 1);
+    const int fixed = fixed_benchmark_steps(limit);
+    const int maxit = fixed ? fixed : limit;
     for (int it = 1; it <= maxit; ++it) {
         double sums[2];
         apply_A<Timed>(s, p, q, sums, overlap, profile);
@@ -280,7 +282,7 @@ static Result solve_cg(const LocalSystem &s, double delta, double *w, double *r,
         double diff = std::fabs(alpha) * std::sqrt(sums[1] * s.hh);
         if (!std::isfinite(diff) || !std::isfinite(zr_new))
             throw std::runtime_error("CG breakdown: non-finite iterate");
-        if (diff < delta) return Result{it, diff};
+        if (fixed ? it == maxit : diff < delta) return Result{it, diff};
         if (zr_new == 0.0) return Result{it, diff};
         start = phase_start<Timed>();
         update_p(s, zr_new / zr, r, p);

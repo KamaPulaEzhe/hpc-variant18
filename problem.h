@@ -4,6 +4,29 @@
 #include <algorithm>
 #include <memory>
 
+#ifdef HPC_GPU_BENCH
+#include <cerrno>
+#include <cstdlib>
+#include <stdexcept>
+#endif
+
+inline int fixed_benchmark_steps(int limit) {
+#ifdef HPC_GPU_BENCH
+    const char *text = std::getenv("HPC_STEPS");
+    if (text) {
+        char *end;
+        errno = 0;
+        const long count = std::strtol(text, &end, 10);
+        if (errno || end == text || *end || count < 1 || count > limit)
+            throw std::runtime_error("HPC_STEPS must be a positive integer within the iteration limit");
+        return int(count);
+    }
+#else
+    (void)limit;
+#endif
+    return 0;
+}
+
 const double A1 = -1.0, B1 = 1.0, A2 = -1.0, B2 = 1.0;
 const double XC = 1.0, YC = 1.0, R = 1.0;
 
