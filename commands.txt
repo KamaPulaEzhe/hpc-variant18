@@ -1,0 +1,73 @@
+# Полюс, вариант 18. Команды итоговых версий.
+# Команды из использованных задач LSF, сведённые к итоговым исходникам.
+
+# 1. Последовательная программа и OpenMP
+./build.sh
+NODE=polus-c4-ib ./submit.sh seq
+bsub -K -q short -W 00:05 -m polus-c4-ib -R "affinity[core(1)]" -oo logs/seq_small.log env GRIDS="20x20 40x40" SAVE=0 ./job.sh seq
+NODE=polus-c4-ib ./submit.sh omp
+
+# 2. MPI
+source /polusfs/setenv/setup.SMPI
+OMPI_CXX=g++ mpicxx -O3 -std=c++11 -Wall -Wextra main_mpi.cpp -o diag
+g++ -O3 -std=c++11 -Wall -Wextra main.cpp -o seq
+
+bsub -K -q short -W 00:03 -m polus-c4-ib -n 4 -R 'span[hosts=1] affinity[core(1)]' bash -c '
+    source /polusfs/setenv/setup.SMPI
+    export LC_ALL=C OMP_NUM_THREADS=1 MPI_HALO=blocking MPI_PROFILE=0
+    ./seq 80 80 1e-6 seq.80.dat
+    for p in 1 2 4; do
+        mpiexec -n "$p" --bind-to core -x MPI_HALO -x MPI_PROFILE ./diag 80 80 1e-6 "diag.$p.80.dat"
+    done
+'
+
+bsub -K -q short -W 00:04 -m polus-c4-ib -n 1 -R 'span[hosts=1] affinity[core(1)]' bash -c '
+    for rep in 1 2 3 4 5; do
+        ./seq 400 600
+        ./seq 800 1200
+    done
+'
+
+mpi_bench() {
+    local p=$1 host=$2 span=$3
+    shift 3
+    bsub -K -q short -W 00:04 -J "mpi_P$p" -m "$host" -n "$p" -R "$span affinity[core(1)]" -oo "mpi_P$p.%J.out" bash -c '
+        source /polusfs/setenv/setup.SMPI
+        export LC_ALL=C OMP_NUM_THREADS=1 MPI_HALO=blocking MPI_PROFILE=0
+        p=$1; shift
+        for grid in "$@"; do
+            m=${grid%x*}; n=${grid#*x}
+            for rep in 1 2 3 4 5; do
+                mpiexec -n "$p" --bind-to core --report-bindings -x MPI_HALO -x MPI_PROFILE ./diag "$m" "$n"
+            done
+            if [[ $p == 2 || $p == 4 ]]; then
+                MPI_PROFILE=1 mpiexec -n "$p" --bind-to core --report-bindings -x MPI_HALO -x MPI_PROFILE ./diag "$m" "$n"
+            fi
+        done
+    ' bash "$p" "$@"
+}
+mpi_bench 2 polus-c2-ib 'span[hosts=1]' 400x600
+mpi_bench 4 polus-c4-ib 'span[hosts=1]' 400x600 800x1200
+mpi_bench 8 polus-c3-ib 'span[hosts=1]' 400x600 800x1200
+mpi_bench 16 polus-c4-ib 'span[hosts=1]' 400x600 800x1200
+mpi_bench 32 'polus-c4-ib polus-c2-ib' 'span[ptile=16]' 800x1200
+
+bsub -K -q short -W 00:05 -m polus-c4-ib -n 4 -R 'span[hosts=1] affinity[core(1)]' bash -c '
+    source /polusfs/setenv/setup.SMPI
+    export LC_ALL=C OMP_NUM_THREADS=1 MPI_HALO=blocking MPI_PROFILE=0
+    for rep in {1..10}; do
+        mpiexec -n 4 --bind-to core -x MPI_HALO -x MPI_PROFILE ./diag 400 600 1e-6
+    done
+'
+
+# 3. MPI + OpenMP
+bash run_polus_hybrid.sh all --wait
+
+# 4. MPI + CUDA
+source /polusfs/setenv/setup.SMPI
+make ARCH=sm_35 HOST_COMP=mpicc GPU_BIN=gpu_sm35
+NODE=polus-c3-ib bash run_polus_gpu.sh check --wait
+NODE=polus-c2-ib GRIDS=18000x18560x1 bash run_polus_gpu.sh bench-cpu
+NODE=polus-c3-ib GRIDS=18000x18560x1 WTIME=00:05 bash run_polus_gpu.sh bench-gpu
+NODE=polus-c2-ib GRIDS=25440x26240x2x10 WTIME=00:20 bash run_polus_gpu.sh bench-cpu
+NODE=polus-c3-ib GRIDS=25440x26240x2x10 WTIME=00:05 bash run_polus_gpu.sh bench-gpu

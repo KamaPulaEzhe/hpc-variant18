@@ -49,25 +49,33 @@ check_solution() {
 }
 
 benchmark() {
-    local test_grids=$1 repeats=$2 steps=$3
-    local m n devices grid rep mode ranks t
+    local test_grids=$1 repeats=$2 steps=$3 scope=$4
+    local m n devices grid grid_steps rep mode ranks t
     local -a modes command
+    local TIMEFORMAT='JOBTIME wall=%3R'
     [[ -r $LSB_AFFINITY_HOSTFILE ]] || fail 'Missing LSF CPU affinity file.'
     local primary_cpus smt
-    primary_cpus=$(awk 'NF>=2{split($2,a,/[,-]/);printf "%s%s",NR==1?"":",",a[1]}' "$LSB_AFFINITY_HOSTFILE")
-    [[ $(awk 'END {print NR}' "$LSB_AFFINITY_HOSTFILE") == 20 ]] || fail 'The benchmark needs 20 physical CPU cores.'
-    smt=$(awk 'NF>=2 {print $2}' "$LSB_AFFINITY_HOSTFILE" |
-        while read -r ids; do expand_cpus "$ids" | wc -l; done | sort -n | head -1)
-    smt=$((smt < 8 ? smt : 8))
-    ((smt > 0)) || fail 'Could not detect available hardware threads.'
-    printf 'BIND omp=%s hybrid_threads_per_rank=%s\n' "$primary_cpus" "$smt"
-    export HPC_STEPS="$steps" MPI_PROFILE=1
+    if [[ $scope != bench-gpu ]]; then
+        primary_cpus=$(awk 'NF>=2{split($2,a,/[,-]/);printf "%s%s",NR==1?"":",",a[1]}' "$LSB_AFFINITY_HOSTFILE")
+        [[ $(awk 'END {print NR}' "$LSB_AFFINITY_HOSTFILE") == 20 ]] || fail 'The CPU benchmark needs 20 physical cores.'
+        smt=$(awk 'NF>=2 {print $2}' "$LSB_AFFINITY_HOSTFILE" |
+            while read -r ids; do expand_cpus "$ids" | wc -l; done | sort -n | head -1)
+        smt=$((smt < 8 ? smt : 8))
+        ((smt > 0)) || fail 'Could not detect available hardware threads.'
+        printf 'BIND omp=%s hybrid_threads_per_rank=%s\n' "$primary_cpus" "$smt"
+    fi
+    export MPI_PROFILE=1
     export OMP_DYNAMIC=FALSE
     unset OMP_PLACES OMP_PROC_BIND
     for grid in $test_grids; do
-        IFS=x read -r m n devices <<< "$grid"
-        modes=(gpu2 seq mpi omp hybrid)
-        if [[ "$devices" == 1 ]]; then modes=(gpu1 "${modes[@]}"); fi
+        IFS=x read -r m n devices grid_steps <<< "$grid"
+        export HPC_STEPS="${grid_steps:-$steps}"
+        modes=()
+        if [[ $scope != bench-cpu ]]; then
+            if [[ "$devices" == 1 ]]; then modes+=(gpu1); fi
+            modes+=(gpu2)
+        fi
+        if [[ $scope != bench-gpu ]]; then modes+=(seq mpi omp hybrid); fi
         for rep in $(seq 1 "$repeats"); do
             for mode in "${modes[@]}"; do
                 ranks=1
@@ -88,9 +96,8 @@ benchmark() {
                                    bash ./run_polus_gpu.sh --rank 1 ./main_gpu "$m" "$n");;
                 esac
                 printf 'RUN mode=%s ranks=%s threads=%s M=%s N=%s steps=%s rep=%s\n' \
-                    "$mode" "$ranks" "$t" "$m" "$n" "$steps" "$rep"
-                /usr/bin/time -f 'JOBTIME wall=%e rss_kb=%M' -o runtime.txt \
-                    "${command[@]}"
+                    "$mode" "$ranks" "$t" "$m" "$n" "$HPC_STEPS" "$rep"
+                { time "${command[@]}" 2>&3; } 3>&2 2>runtime.txt
                 cat runtime.txt
             done
         done
@@ -103,42 +110,52 @@ case "${1:-}" in
         shift
         mpi_environment
         printf 'JOB id=%s host=%s GPUs=%s\n' "$LSB_JOBID" "$(hostname -s)" "${CUDA_VISIBLE_DEVICES:-unset}"
-        nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits
+        if [[ $1 != bench-cpu ]]; then
+            nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits
+        fi
         if [[ $1 == check ]]; then
             check_solution 80 80
             check_solution 800 1200
         else
-            benchmark "$2" "$3" "$4"
+            benchmark "$2" "$3" "$4" "$1"
         fi
         exit;;
 esac
 
 usage() {
     cat <<'EOF'
-Usage: bash run_polus_gpu.sh [check|bench] [--wait|--dry-run]
+Usage: bash run_polus_gpu.sh [check|bench|bench-cpu|bench-gpu] [--wait|--dry-run]
 NODE="polus-c3-ib polus-c4-ib" REPEATS=3 STEPS=18 WTIME=00:27 ARCH=sm_60 HOST_COMP=mpicc
-GRIDS="18000x18560x1 25440x26240x2"
-The final grid field is the minimum number of GPUs. A grid marked 1 is tested with both 1 and 2 GPUs.
+Use NODE=polus-c2-ib for a separate bench-cpu on the CPU node.
+GRIDS="18000x18560x1 25440x26240x2x10"
+Grid format: MxNxMIN_GPU[xSTEPS]. MIN_GPU=1 runs on both 1 and 2 GPUs.
+The optional fourth field overrides STEPS for that grid.
 EOF
 }
 
 mode="${1:-check}"
 option="${2:-}"
-case "$mode" in check|bench) ;; -h|--help) usage; exit;; *) usage >&2; exit 1;; esac
+case "$mode" in check|bench|bench-cpu|bench-gpu) ;; -h|--help) usage; exit;; *) usage >&2; exit 1;; esac
 case "$option" in ''|--wait|--dry-run) ;; *) usage >&2; exit 1;; esac
 [[ $# -le 2 ]] || fail 'Too many arguments.'
 node="${NODE:-polus-c3-ib polus-c4-ib}"
 repeats="${REPEATS:-3}"
 steps="${STEPS:-18}"
 wtime="${WTIME:-00:27}"
-grids="${GRIDS:-18000x18560x1 25440x26240x2}"
-for grid in $grids; do [[ $grid =~ ^[0-9]+x[0-9]+x[12]$ ]] || fail "Invalid grid: $grid"; done
+grids="${GRIDS:-18000x18560x1 25440x26240x2x10}"
+for grid in $grids; do [[ $grid =~ ^[0-9]+x[0-9]+x[12](x[1-9][0-9]*)?$ ]] || fail "Invalid grid: $grid"; done
 [[ -n "$grids" && $repeats =~ ^[1-9][0-9]*$ && $steps =~ ^[1-9][0-9]*$ && $wtime =~ ^[0-9]+:[0-5][0-9]$ ]] ||
     fail 'Invalid GRIDS, REPEATS, STEPS or WTIME.'
 [[ $node =~ ^[[:alnum:]._-]+(\ [[:alnum:]._-]+)*$ ]] || fail 'Invalid NODE.'
 ranks=20
 exclusive='#BSUB -x'
-if [[ $mode == check ]]; then ranks=2; exclusive=; fi
+targets=(all cpu)
+binaries=(main_gpu gpu_seq gpu_omp gpu_mpi gpu_hybrid)
+if [[ $mode == check || $mode == bench-gpu ]]; then ranks=2; exclusive=; fi
+case "$mode" in
+    bench-cpu) targets=(cpu); binaries=(gpu_seq gpu_omp gpu_mpi gpu_hybrid);;
+    bench-gpu) targets=(all); binaries=(main_gpu);;
+esac
 project=$(cd "$(dirname "$0")" && pwd)
 cd "$project"
 if [[ $option == --dry-run ]]; then
@@ -146,16 +163,17 @@ if [[ $option == --dry-run ]]; then
 else
     command -v bsub >/dev/null || fail 'Submit from the Polus frontend.'
     mpi_environment
-    make ARCH="${ARCH:-sm_60}" HOST_COMP="${HOST_COMP:-mpicc}" all cpu
+    make ARCH="${ARCH:-sm_60}" HOST_COMP="${HOST_COMP:-mpicc}" "${targets[@]}"
     run_dir=$(mktemp -d "$project/gpu-run.XXXXXXXX")
-    for file in main_gpu gpu_seq gpu_omp gpu_mpi gpu_hybrid run_polus_gpu.sh; do cp "$file" "$run_dir/"; done
+    for file in "${binaries[@]}" run_polus_gpu.sh; do cp "$file" "$run_dir/"; done
 fi
 script="$run_dir/gpu.lsf"
 {
     printf '#!/bin/bash\n#BSUB -q short\n#BSUB -J v18_gpu_%s\n#BSUB -m "%s"\n#BSUB -n %s\n#BSUB -W %s\n' \
         "$mode" "$node" "$ranks" "$wtime"
     if [[ -n "$exclusive" ]]; then printf '%s\n' "$exclusive"; fi
-    printf '#BSUB -R "span[hosts=1] affinity[core(1)]"\n#BSUB -gpu "num=2:mode=exclusive_process"\n'
+    printf '#BSUB -R "span[hosts=1] affinity[core(1)]"\n'
+    if [[ $mode != bench-cpu ]]; then printf '#BSUB -gpu "num=2:mode=exclusive_process"\n'; fi
     printf '#BSUB -oo gpu.%%J.out\n#BSUB -eo gpu.%%J.err\n'
     printf '\nset -e\ncd %q\nexec bash run_polus_gpu.sh --worker %q %q %q %q\n' \
         "$run_dir" "$mode" "$grids" "$repeats" "$steps"
